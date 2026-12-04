@@ -1,207 +1,348 @@
-// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Amalgam Solucoes em TI Ltda
+//
+// SPDX-License-Identifier: LGPL-2.1-only
+
 package totalcross.lab.graphics;
 
+import totalcross.db.sqlite.SQLiteConnection;
 import totalcross.io.File;
-import totalcross.json.JSONObject;
-import totalcross.sys.Convert;
+import totalcross.sql.ResultSet;
+import totalcross.sql.Statement;
 import totalcross.sys.Settings;
 import totalcross.sys.Vm;
-import totalcross.ui.Button;
-import totalcross.ui.Control;
-import totalcross.ui.Edit;
-import totalcross.ui.Label;
 import totalcross.ui.MainWindow;
-import totalcross.ui.event.ControlEvent;
-import totalcross.ui.event.Event;
-import totalcross.ui.gfx.Color;
-import totalcross.ui.gfx.Graphics;
+import totalcross.ui.image.Image;
 
-/**
- * Minimal iOS rendering regression: bright color panels + primitive shapes,
- * simple native controls, and one interactive state transition.
- *
- * TC_GRAPHICS_JSON events are ALSO persisted in appPath/Documents so tests do
- * not depend on privacy-redacted iOS NSLog or Skia accessibility.
- * No SQLite or network operations are used.
- */
+/** iOS physical-device cooperative shutdown and persistence probe. */
 public final class GraphicsSmokeProbe extends MainWindow {
-  private static final String REPORT_NAME = "tc-ios-graphics-report.log";
-  private final StringBuffer report = new StringBuffer();
-  private Label status;
-  private Label heading;
-  private Edit edit;
-  private Button button;
-  private PrimitivePanel panel;
-  private boolean changed;
-  private boolean initialPaintReported;
-  private boolean updatedPaintReported;
-
-  public GraphicsSmokeProbe() {
-    super();
-    setBackColor(Color.WHITE);
-  }
+  private static final String PERSISTED_VALUE = "worker-shutdown-committed";
+  private static final String PREFIX = "TC_WORKER_PREFIX\n";
+  private static volatile boolean releaseWorker;
+  private static volatile boolean timeoutMode;
+  private static volatile boolean requesterGo;
+  private static volatile int raceAttempts;
+  private static volatile int workerReady;
+  private static volatile int churnComplete;
+  private static volatile int nestedComplete;
+  private static volatile int requestersReady;
+  private static ShutdownWorker shutdownWorker;
+  private static FinalizerSentinel finalizerSentinel;
 
   @Override
   public void initUI() {
+    System.out.println("TC_PATH_MARKER appPath=" + Settings.appPath + " vmPath=" + Settings.vmPath);
+    System.out.println("TC_STARTUP_MARKER");
     try {
-      emit("startup", "PASS", "platform=" + Settings.platform
-          + "; appPath=" + Settings.appPath);
-      if (!Settings.isIOS()) {
-        emit("platform", "INFO", "Graphics smoke designed for iOS; running on " + Settings.platform);
+      if (new File(path("native-shutdown-verify-settings")).exists()) {
+        if (!PERSISTED_VALUE.equals(Settings.appSettings)) {
+          throw new IllegalStateException("saved appSettings did not survive restart: "
+              + Settings.appSettings);
+        }
+        System.out.println("TC_SETTINGS_PERSISTED");
+        System.out.println("TC_STARTUP_COMPLETE");
+        MainWindow.exit(0);
+        return;
       }
-
-      int sw = width > 0 ? width : Settings.screenWidth;
-      int sh = height > 0 ? height : Settings.screenHeight;
-      int margin = Math.max(12, sw / 20);
-      int gap = Math.max(8, sh / 90);
-      int row = Math.max(36, sh / 17);
-      int usable = sw - 2 * margin;
-      if (usable <= 40 || sh <= 150) {
-        throw new IllegalStateException("Unexpected screen: " + sw + "x" + sh);
+      if (Settings.appPath == null || Settings.appPath.length() == 0
+          || Settings.vmPath == null || Settings.vmPath.length() == 0) {
+        throw new IllegalStateException("native path discovery returned an empty directory");
       }
-
-      heading = new Label("TOTALCROSS GRAPHICS 7.3.0");
-      heading.setForeColor(Color.BLACK);
-      add(heading, margin, Math.max(14, sh / 16), usable, row);
-
-      status = new Label("READY - four colors and shapes");
-      status.setForeColor(Color.BLACK);
-      add(status, margin, Math.max(14, sh / 16) + row + gap, usable, row);
-
-      panel = new PrimitivePanel(this);
-      panel.setBackColor(Color.WHITE);
-      int panelY = Math.max(14, sh / 16) + 2 * (row + gap);
-      int panelH = Math.max(100, Math.min(sh / 3, sh - panelY - 4 * (row + gap)));
-      add(panel, margin, panelY, usable, panelH);
-
-      Label editCaption = new Label("EDIT CONTROL");
-      editCaption.setForeColor(Color.BLACK);
-      int captionY = panelY + panelH + gap;
-      add(editCaption, margin, captionY, usable, row);
-
-      edit = new Edit();
-      edit.setText("EDIT READY");
-      int editY = captionY + row + gap;
-      add(edit, margin, editY, usable, row);
-
-      button = new Button("CHANGE COLORS");
-      button.setBackColor(Color.getRGB(0, 90, 180));
-      button.setForeColor(Color.WHITE);
-      int buttonY = editY + row + gap;
-      add(button, margin, buttonY, usable, row + Math.max(8, gap));
-
-      Label footer = new Label("Tap button: colors, label and edit change");
-      footer.setForeColor(Color.BLACK);
-      int footerY = buttonY + row + 2 * gap;
-      if (footerY + row < sh) {
-        add(footer, margin, footerY, usable, row);
+      if (Settings.appPath.length() < 220
+          && new File(Settings.appPath + "/comparison-control.jpg").exists()) {
+        checkFile();
+        checkSqlite();
+        checkJpeg();
       }
-      emit("controls-created", "PASS", "Label, Edit, Button, PrimitivePanel added");
-      emit("layout", "INFO", "screen=" + sw + "x" + sh
-          + ";buttonCenterRelX=" + ((margin + usable / 2.0) / sw)
-          + ";buttonCenterRelY=" + ((buttonY + (row + Math.max(8, gap)) / 2.0) / sh));
-      // The actual rendering is verified separately from screenshots by Appium.
-      repaintNow();
+      runWorkerShutdownProbe();
     } catch (Throwable failure) {
-      emit("init", "FAIL", failure.toString());
-      failure.printStackTrace();
-      try {
-        add(new Label("GRAPHICS INIT FAILED"), CENTER, CENTER);
-      } catch (Throwable ignored) {
-        // Native startup log remains available.
-      }
+      System.out.println("TC_STARTUP_FAILURE=" + failure.getClass().getName()
+          + ":" + failure.getMessage());
+      MainWindow.exit(1);
     }
   }
 
   @Override
-  public void onEvent(Event event) {
-    if (event.type == ControlEvent.PRESSED && event.target == button) {
-      try {
-        changed = !changed;
-        status.setText(changed ? "BUTTON OK - palette changed" : "READY - four colors and shapes");
-        edit.setText(changed ? "EDIT UPDATED" : "EDIT READY");
-        button.setText(changed ? "RESET COLORS" : "CHANGE COLORS");
-        emit("button-pressed", "PASS", "changed=" + changed + ";edit=" + edit.getText());
-        panel.repaintNow();
-        status.repaintNow();
-        edit.repaintNow();
-        button.repaintNow();
-      } catch (Throwable failure) {
-        emit("button-pressed", "FAIL", failure.toString());
-        failure.printStackTrace();
-      }
-    }
-  }
-
-  void panelPainted() {
-    if (changed) {
-      if (!updatedPaintReported) {
-        updatedPaintReported = true;
-        emit("canvas-painted-updated", "PASS", "palette=updated");
-      }
-    } else if (!initialPaintReported) {
-      initialPaintReported = true;
-      emit("canvas-painted-initial", "PASS", "palette=initial");
-    }
-  }
-
-  private void emit(String stage, String statusText, String detail) {
+  public void onExit() {
+    System.out.println("TC_ON_EXIT_ENTER");
     try {
-      JSONObject record = new JSONObject();
-      record.put("stage", stage);
-      record.put("status", statusText);
-      record.put("detail", detail);
-      String line = "TC_GRAPHICS_JSON " + record.toString();
-      Vm.debug(line);
-      report.append(line).append('\n');
-      // Small, discrete checkpoint write; not in every paint frame.
-      String path = Convert.appendPath(Settings.appPath, REPORT_NAME);
-      byte[] bytes = report.toString().getBytes();
-      try (File file = new File(path, File.CREATE_EMPTY)) {
-        int n = file.writeBytes(bytes, 0, bytes.length);
-        if (n != bytes.length) {
-          Vm.debug("TC_GRAPHICS_PERSIST_FAILED short-write=" + n);
-        }
-        file.flush();
+      new Thread().start();
+      System.out.println("TC_ON_EXIT_ADMISSION_FAILURE worker-start-was-accepted");
+    } catch (IllegalThreadStateException expected) {
+      System.out.println("TC_ON_EXIT_ADMISSION_REJECTED");
+    }
+    if (!timeoutMode && shutdownWorker != null) {
+      synchronized (GraphicsSmokeProbe.class) {
+        releaseWorker = true;
       }
-    } catch (Throwable failure) {
-      Vm.debug("TC_GRAPHICS_PERSIST_FAILED " + failure);
+      System.out.println("TC_ON_EXIT_RELEASE_SENT");
     }
   }
 
-  private static final class PrimitivePanel extends Control {
-    private final GraphicsSmokeProbe owner;
-
-    PrimitivePanel(GraphicsSmokeProbe owner) {
-      this.owner = owner;
+  private void runWorkerShutdownProbe() throws Exception {
+    timeoutMode = new File(path("native-shutdown-timeout")).exists();
+    boolean admissionRaceMode = new File(path("native-shutdown-admission-race")).exists();
+    boolean workerExit = new File(path("native-shutdown-worker-exit")).exists();
+    boolean concurrentExit = new File(path("native-shutdown-concurrent-exit")).exists();
+    synchronized (GraphicsSmokeProbe.class) {
+      releaseWorker = false;
+    }
+    workerReady = 0;
+    churnComplete = 0;
+    nestedComplete = 0;
+    requestersReady = 0;
+    raceAttempts = 0;
+    requesterGo = false;
+    finalizerSentinel = new FinalizerSentinel();
+    shutdownWorker = new ShutdownWorker();
+    shutdownWorker.start();
+    if (admissionRaceMode) {
+      new AdmissionRaceWorker().start();
     }
 
-    @Override
-    public void onPaint(Graphics g) {
-      int w = Math.max(1, width);
-      int h = Math.max(1, height);
-      int[] palette = owner.changed
-          ? new int[] {Color.CYAN, Color.MAGENTA, Color.ORANGE, Color.getRGB(132, 60, 220)}
-          : new int[] {Color.RED, Color.GREEN, Color.BLUE, Color.YELLOW};
-      g.backColor = Color.WHITE;
-      g.fillRect(0, 0, w, h);
-      // Four broad, saturated panels are easy to identify in an iPhone PNG.
-      for (int i = 0; i < 4; i++) {
-        int x0 = i * w / 4;
-        int x1 = (i + 1) * w / 4;
-        g.backColor = palette[i];
-        g.fillRect(x0, 0, x1 - x0, h);
+    for (int i = 0; i < 10000 && (workerReady == 0 || churnComplete != 8
+        || nestedComplete != 8); i++) {
+      Vm.safeSleep(1);
+    }
+    if (workerReady == 0 || churnComplete != 8 || nestedComplete != 8) {
+      throw new IllegalStateException("managed worker did not reach its open-file/transaction barrier");
+    }
+    Vm.gc();
+    System.out.println("TC_WORKER_READY file-open=1 transaction-open=1 churn=" + churnComplete
+        + " nested=" + nestedComplete);
+
+    if (workerExit || concurrentExit) {
+      int count = concurrentExit ? 2 : 1;
+      for (int i = 0; i < count; i++) {
+        new ExitRequester().start();
       }
-      g.foreColor = Color.BLACK;
-      g.drawRect(0, 0, w - 1, h - 1);
-      g.drawLine(0, 0, w - 1, h - 1);
-      g.drawLine(0, h - 1, w - 1, 0);
-      g.backColor = Color.WHITE;
-      g.fillCircle(w / 2, h / 2, Math.max(6, Math.min(w, h) / 6));
-      g.foreColor = Color.BLACK;
-      g.drawCircle(w / 2, h / 2, Math.max(6, Math.min(w, h) / 6));
-      g.drawText("Skia: line / rect / circle", Math.max(6, w / 30), Math.max(14, h / 9));
-      owner.panelPainted();
+      for (int i = 0; i < 10000 && requestersReady != count; i++) {
+        Vm.safeSleep(1);
+      }
+      if (requestersReady != count) {
+        throw new IllegalStateException("exit requester did not reach its barrier");
+      }
+      System.out.println("TC_STARTUP_COMPLETE");
+      requesterGo = true;
+    } else {
+      System.out.println("TC_STARTUP_COMPLETE");
+      System.out.println("TC_PROBE_EXIT_CALL_BEGIN");
+      MainWindow.exit(0);
+      System.out.println("TC_PROBE_EXIT_CALL_RETURN");
     }
+  }
+
+  private static final class ShutdownWorker extends Thread {
+    @Override
+    public void run() {
+      File output = null;
+      SQLiteConnection database = null;
+      Statement statement = null;
+      try {
+        for (int i = 0; i < 8; i++) {
+          new ChurnWorker().start();
+        }
+
+        output = new File(path("native-worker-write.bin"), File.CREATE_EMPTY);
+        byte[] prefix = PREFIX.getBytes();
+        output.writeBytes(prefix, 0, prefix.length);
+        output.flush();
+
+        String databasePath = path("native-worker.sqlite");
+        database = new SQLiteConnection("jdbc:sqlite:" + databasePath, databasePath);
+        statement = database.createStatement();
+        statement.executeUpdate("create table if not exists shutdown_probe (id integer primary key, state text)");
+        if (!timeoutMode) {
+          statement.executeUpdate("delete from shutdown_probe");
+          statement.executeUpdate("insert into shutdown_probe values (1, 'baseline')");
+        }
+        database.setAutoCommit(false);
+        statement.executeUpdate("update shutdown_probe set state='"
+            + (timeoutMode ? "uncommitted-timeout" : PERSISTED_VALUE) + "' where id=1");
+        Settings.appSettings = timeoutMode ? "worker-shutdown-uncommitted" : PERSISTED_VALUE;
+        workerReady = 1;
+
+        if (timeoutMode) {
+          while (true) {
+            Vm.sleep(10);
+          }
+        }
+        System.out.println("TC_WORKER_WAIT_ENTER release=" + releaseWorker);
+        boolean released;
+        do {
+          synchronized (GraphicsSmokeProbe.class) {
+            released = releaseWorker;
+          }
+          if (!released) {
+            Vm.sleep(1);
+          }
+        } while (!released);
+        System.out.println("TC_WORKER_RELEASE_OBSERVED");
+
+        byte[] tail = new byte[65536];
+        for (int i = 0; i < tail.length; i++) {
+          tail[i] = (byte) ((i * 17 + 3) & 0xff);
+        }
+        output.writeBytes(tail, 0, tail.length);
+        output.flush();
+        output.close();
+        output = null;
+        database.commit();
+        statement.close();
+        statement = null;
+        database.close();
+        database = null;
+        System.out.println("TC_WORKER_WRITE_COMPLETE bytes=" + (prefix.length + tail.length)
+            + " flush=1 close=1 sqlite-commit=1");
+      } catch (Throwable failure) {
+        System.out.println("TC_WORKER_FAILURE=" + failure.getClass().getName()
+            + ":" + failure.getMessage());
+      } finally {
+        try {
+          if (output != null) {
+            output.close();
+          }
+          if (statement != null) {
+            statement.close();
+          }
+          if (database != null) {
+            database.close();
+          }
+        } catch (Throwable closeFailure) {
+          System.out.println("TC_WORKER_CLOSE_FAILURE=" + closeFailure.getClass().getName());
+        }
+      }
+    }
+  }
+
+  private static final class ChurnWorker extends Thread {
+    @Override
+    public void run() {
+      byte[] pressure = new byte[131072];
+      pressure[0] = 1;
+      new NestedWorker().start();
+      synchronized (GraphicsSmokeProbe.class) {
+        churnComplete++;
+      }
+    }
+  }
+
+  private static final class NestedWorker extends Thread {
+    @Override
+    public void run() {
+      byte[] pressure = new byte[131072];
+      pressure[0] = 2;
+      synchronized (GraphicsSmokeProbe.class) {
+        nestedComplete++;
+      }
+    }
+  }
+
+  private static final class ExitRequester extends Thread {
+    @Override
+    public void run() {
+      synchronized (GraphicsSmokeProbe.class) {
+        requestersReady++;
+      }
+      while (!requesterGo) {
+        Vm.sleep(1);
+      }
+      MainWindow.exit(0);
+    }
+  }
+
+  private static final class AdmissionRaceWorker extends Thread {
+    @Override
+    public void run() {
+      for (int i = 0; i < 4096; i++) {
+        try {
+          new RaceChild().start();
+          raceAttempts++;
+        } catch (IllegalThreadStateException expected) {
+          System.out.println("TC_ADMISSION_RACE_REJECTED attempts=" + raceAttempts);
+          System.out.println("TC_ADMISSION_RACE_EXCEPTION_HANDLED type=IllegalThreadStateException");
+          return;
+        }
+        if ((i & 3) == 0) {
+          Vm.sleep(1);
+        }
+      }
+      System.out.println("TC_ADMISSION_RACE_NOT_REJECTED attempts=" + raceAttempts);
+    }
+  }
+
+  private static final class RaceChild extends Thread {
+    @Override
+    public void run() {
+      byte[] pressure = new byte[4096];
+      pressure[0] = 3;
+    }
+  }
+
+  private static final class FinalizerSentinel {
+    @Override
+    protected void finalize() {
+      Vm.debug("TC_FINALIZER_RAN");
+    }
+  }
+
+  private static void checkFile() throws Exception {
+    String path = Settings.appPath + "/native-startup-file.bin";
+    byte[] expected = "native-startup-file".getBytes();
+    File output = new File(path, File.CREATE_EMPTY);
+    if (output.writeBytes(expected, 0, expected.length) != expected.length) {
+      throw new IllegalStateException("file write length mismatch");
+    }
+    output.close();
+
+    byte[] actual = new byte[expected.length];
+    File input = new File(path, File.READ_WRITE);
+    int length = input.readBytes(actual, 0, actual.length);
+    input.close();
+    if (length != expected.length) {
+      throw new IllegalStateException("file read length mismatch: " + length);
+    }
+    for (int i = 0; i < expected.length; i++) {
+      if (actual[i] != expected[i]) {
+        throw new IllegalStateException("file read content mismatch at " + i);
+      }
+    }
+    new File(path).delete();
+    System.out.println("TC_FILE_CONTROL_PASS");
+  }
+
+  private static void checkSqlite() throws Exception {
+    String path = Settings.appPath + "/native-startup.sqlite";
+    SQLiteConnection database = new SQLiteConnection("jdbc:sqlite:" + path, path);
+    Statement statement = database.createStatement();
+    statement.executeUpdate("create table if not exists startup_probe (value integer)");
+    statement.executeUpdate("delete from startup_probe");
+    statement.executeUpdate("insert into startup_probe values (1)");
+    statement.close();
+    database.close();
+
+    database = new SQLiteConnection("jdbc:sqlite:" + path, path);
+    statement = database.createStatement();
+    ResultSet result = statement.executeQuery("pragma integrity_check");
+    if (!result.next() || !"ok".equals(result.getString(1))) {
+      throw new IllegalStateException("SQLite integrity_check did not return ok");
+    }
+    result.close();
+    statement.close();
+    database.close();
+    System.out.println("TC_SQLITE_CONTROL_PASS integrity_check=ok");
+  }
+
+  private static void checkJpeg() throws Exception {
+    Image jpeg = new Image(Settings.appPath + "/comparison-control.jpg");
+    if (jpeg.getWidth() != 8 || jpeg.getHeight() != 8) {
+      throw new IllegalStateException("known-good JPEG dimensions changed");
+    }
+    Image canvas = new Image(16, 16);
+    canvas.getGraphics().drawImage(jpeg, 0, 0);
+    System.out.println("TC_JPEG_CONTROL_PASS width=8 height=8");
+  }
+
+  private static String path(String name) {
+    return Settings.appPath + "/" + name;
   }
 }

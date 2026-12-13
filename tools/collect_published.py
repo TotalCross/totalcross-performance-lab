@@ -46,3 +46,10 @@ for system in ['android','ios']:
                 if re.search(r'https?:|secret|access.key|password|token|signature|authorization|credential|arn:aws',l,re.I):continue
                 line=re.sub(r'[A-Fa-f0-9]{24,}','[redacted]',l)[:215]
                 if line not in seen and len(seen)<95: print('PHASE',line);seen.add(line)
+        for p in out.rglob('*_Test_spec_output.txt'):
+            for line in p.read_text(errors='replace').splitlines()[-35:]:
+                if re.search(r'https?:|secret|access.key|password|token|signature|authorization|credential|arn:aws|/home/|/tmp/',line,re.I):continue
+                print('ENDSPEC',re.sub(r'[A-Fa-f0-9]{24,}','[redacted]',line)[:185])
+            break
+        for value in data.get('suiteErrors',{}).values():
+            print('SUITE ACCESS', str(value).split('operation:')[0][:95])

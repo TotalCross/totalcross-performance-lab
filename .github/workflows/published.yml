@@ -2,6 +2,7 @@ name: Published SDK 7.3.0 physical startup
 on:
   push:
     branches: [test/sqlite-plaintext-7.3.0]
+    paths: [.github/workflows/published.yml, tools/collect_published.py, tools/published_devicefarm.py, tests/published/**]
 permissions:
   contents: read
   id-token: write
@@ -68,3 +69,26 @@ jobs:
           EXECUTE_PUBLISHED: >-
             ${{ github.event.head_commit.message == 'test(release): run one Android and one iPhone session for 7.3.0' && 'yes' || 'no' }}
         run: python tools/published_devicefarm.py ${{ matrix.system }}
+
+  collect:
+    if: >-
+      github.event.head_commit.message == 'test(release): collect existing mobile startup evidence'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install boto3
+      - uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_DEVICE_FARM_ROLE_ARN }}
+          aws-region: us-west-2
+          role-session-name: TotalCrossPublishedCollect
+      - name: Collect existing runs without starting devices
+        env:
+          AWS_DEVICE_FARM_PROJECT_ARN: ${{ vars.AWS_DEVICE_FARM_PROJECT_ARN }}
+        run: python tools/collect_published.py

@@ -30,3 +30,19 @@ for system in ['android','ios']:
                 for name in z.namelist():
                     if name.endswith('unittest.log'):diagnostic(z.read(name))
                     if name.endswith(('-0.png','-10.png')):print('CAPTURE',Path(name).name,len(z.read(name)))
+    if system=='android':
+        for j in data['jobs']:
+            info=client.get_job(arn=j['arn'])['job']
+            print('SUMMARY',info.get('result'),info.get('resultCode'),info.get('counters'),info.get('message'))
+        for rows in data.get('suites',{}).values():
+            for s in rows: print('SUITE',s.get('name'),s.get('result'),s.get('message'))
+        for k in ('suiteErrors','testErrors'):
+            if data.get(k):print('MISSING',k)
+        for p in out.rglob('*'):
+            if not p.is_file() or p.suffix.lower() not in ('.log','.txt'):continue
+            print('FILE',p.name[:75])
+            for l in p.read_text(errors='replace').splitlines():
+                if not re.search(r'(?i)(phase (?:status|complete|failed)|exit (?:status|code)|bad substitution|command failed|error while executing|command terminated|pipeline failed|test spec|failed to execute|test phase|post_test|appngqv.*(?:crash|anr|died)|crash.*appngqv|process totalcross.appngqv|instrumentation_failed|devicefarm.*(?:fail|error))',l):continue
+                if re.search(r'https?:|secret|access.key|password|token|signature|authorization|credential|arn:aws',l,re.I):continue
+                line=re.sub(r'[A-Fa-f0-9]{24,}','[redacted]',l)[:215]
+                if line not in seen and len(seen)<95: print('PHASE',line);seen.add(line)

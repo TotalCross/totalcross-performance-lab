@@ -1,0 +1,70 @@
+name: Published SDK 7.3.0 physical startup
+on:
+  push:
+    branches: [test/sqlite-plaintext-7.3.0]
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: published-sdk-730-devicefarm
+  cancel-in-progress: false
+jobs:
+  physical:
+    if: >-
+      github.repository == 'TotalCross/totalcross-performance-lab' && github.event.head_commit.message == 'test(release): run one Android and one iPhone session for 7.3.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [android, ios]
+    env:
+      AWS_DEVICE_FARM_PROJECT_ARN: ${{ vars.AWS_DEVICE_FARM_PROJECT_ARN }}
+      AWS_DEVICE_FARM_DEVICE_POOL_ARN: ${{ vars.AWS_DEVICE_FARM_DEVICE_POOL_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare the pinned public Maven consumer
+        run: |
+          mkdir -p consumer/src/main/java/probe
+          for file in pom.xml src/main/java/probe/ReleaseProbe.java farm.py; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/TotalCross/totalcross/8205acf523bc73232c416be7f18ab647e375fc06/validation/published-sdk/$file" -o "consumer/$file"
+          done
+          python -m pip install boto3
+          if [ "${{ matrix.system }}" = ios ]; then
+            mkdir -p bundle/tests
+            cp tests/published/test_published.py bundle/tests/
+            cp tests/devicefarm-ios/requirements.txt bundle/
+            python -m pip download --only-binary=:all: --dest bundle/wheelhouse -r bundle/requirements.txt
+          fi
+      - name: Package the release probe privately
+        working-directory: consumer
+        env:
+          TOTALCROSS_ACTIVATION_KEY: ${{ secrets.TOTALCROSS_ACTIVATION_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$TOTALCROSS_ACTIVATION_KEY" =~ ^[a-fA-F0-9]{24}$ ]] || { echo 'Missing or invalid activation secret'; exit 1; }
+          for attempt in 1 2 3; do
+            if mvn -B -ntp package 2>&1 | tee "$RUNNER_TEMP/build.log"; then break; fi
+            grep -q 'status code: 429' "$RUNNER_TEMP/build.log" && [[ "$attempt" -lt 3 ]] || exit 1
+            sleep 30
+          done
+          python farm.py
+      - uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_DEVICE_FARM_ROLE_ARN }}
+          aws-region: us-west-2
+          role-session-name: TotalCrossPublishedSmoke
+      - name: Validate or run one physical session per platform
+        env:
+          EXECUTE_PUBLISHED: >-
+            ${{ github.event.head_commit.message == 'test(release): run one Android and one iPhone session for 7.3.0' && 'yes' || 'no' }}
+        run: python tools/published_devicefarm.py ${{ matrix.system }}

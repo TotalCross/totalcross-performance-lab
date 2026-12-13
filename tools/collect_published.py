@@ -32,7 +32,7 @@ for system in ['android','ios']:
                     if name.endswith(('-0.png','-10.png')):print('CAPTURE',Path(name).name,len(z.read(name)))
     if system=='android':
         for j in data['jobs']:
-            info=client.get_job(arn=j['arn'])['job']
+            info=j
             print('SUMMARY',info.get('result'),info.get('resultCode'),info.get('counters'),info.get('message'))
         for rows in data.get('suites',{}).values():
             for s in rows: print('SUITE',s.get('name'),s.get('result'),s.get('message'))

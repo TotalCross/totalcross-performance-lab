@@ -78,8 +78,8 @@ merely because the associated experiment ended.
 - [Image rendering benchmark contract](../../benchmarks/image-rendering/README.md)
 - [P12 closure and causal conclusions](../../reports/p12-production-candidate-final.md)
 - [TotalCross production reconstruction audit](https://github.com/TotalCross/totalcross/blob/6beef491f28c63aa364d3661dd5c37ccff01fb0d/.agent/reports/image-rendering-reconstruction-final.md)
-- [Original reconstruction map](https://github.com/TotalCross/totalcross/blob/a58a8f47ad81984be5f25e8310bcb6290056ffd1/.agent/reconstruction/image-rendering-reconstruction-map.md)
-- [Original tooling audit](https://github.com/TotalCross/totalcross/blob/02d9e2e7d8aca431f03793111c613199450eb464/.agent/reconstruction/performance-tooling-audit.md)
+- [Original reconstruction map](../archive/7.3.0/image-rendering-reconstruction-map.md)
+- [Original tooling audit](../archive/7.3.0/performance-tooling-audit.md)
 
 The dedicated Windows performance benchmark remains unexecuted in the P12
 closure. Do not reopen the old image PRs solely for that measurement.

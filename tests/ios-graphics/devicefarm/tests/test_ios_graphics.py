@@ -1,13 +1,4 @@
-"""Physical-iPhone visual smoke for TotalCross 7.3.0 Skia and basic UI.
-
-The native app writes paint/callback checkpoints into Documents. Appium pulls
-those checkpoints and captures PNG screenshots. PNG pixels are decoded with
-Python's standard library so a totally black screen CANNOT be mistaken for
-success just because the native onPaint call returned without an exception.
-
-Expected: 4 large initial RGBY panels, then CYAN/MAGENTA/ORANGE/PURPLE after
-a real coordinate tap on the TotalCross Button. Label and Edit update as well.
-"""
+"""UIScene device regression. Appium + TotalCross Documents + PNG validation."""
 import base64
 import json
 import os
@@ -143,7 +134,7 @@ def installed_bundle(driver):
         "returnAttributes": ["CFBundleIdentifier", "CFBundleName",
                              "CFBundleDisplayName", "UIFileSharingEnabled"],
     })
-    save("ios-installed-apps.json", json.dumps(apps, indent=2))
+
     if not isinstance(apps, dict):
         raise RuntimeError("Unexpected installed-app listing")
     candidates = [(bundle, meta) for bundle, meta in apps.items()
@@ -153,9 +144,7 @@ def installed_bundle(driver):
              "graphics" in (bundle + " " + str(meta.get("CFBundleName") or "")).lower()]
     if len(match) == 1:
         return match[0][0]
-    if not match and len(candidates) == 1:
-        return candidates[0][0]
-    raise RuntimeError("Ambiguous file-sharing application: " + repr(candidates))
+    raise RuntimeError("Missing or ambiguous probe")
 
 
 def pull_trace(driver, bundle):
@@ -174,181 +163,102 @@ def pull_trace(driver, bundle):
     return events
 
 
-def pull_native_graphics_trace(driver, bundle):
-    """Collect the opt-in Objective-C trace even when screenshot assertions fail.
 
-    The trace is created only by the dedicated native-diagnostics build.
-    Missing it is recorded, not treated as a failure of earlier A/B controls.
-    """
-    payload = driver.execute_script("mobile: pullFile", {
-        "remotePath": "@%s:documents/%s" % (bundle, NATIVE_TRACE_NAME),
-    })
-    if not isinstance(payload, str):
-        raise ValueError("native pullFile did not return base64")
-    contents = base64.b64decode(payload, validate=True).decode(
-        "utf-8", errors="replace")
-    save(NATIVE_TRACE_NAME, contents)
-    stages = {}
-    for line in contents.splitlines():
-        match = re.search(r"(?:^| )stage=([a-z-]+)(?: |$)", line)
-        if line.startswith("TC_IOS_GFX ") and match:
-            stage = match.group(1)
-            stages[stage] = stages.get(stage, 0) + 1
-    summary = {"lines": len(contents.splitlines()), "bytes": len(contents.encode("utf-8")),
-               "stages": stages}
-    save("ios-native-graphics-summary.json", json.dumps(summary, indent=2))
-    return summary
+def state(events):
+    row = events[-1]["detail"].split(",", 7)
+    assert len(row) == 8
+    return [int(x) for x in row[:7]] + row[7:]
 
 
-def has_pass(events, name):
-    return any(e.get("stage") == name and e.get("status") == "PASS"
-               for e in events)
+class SceneTest(unittest.TestCase):
+    def test_scene(self):
+        options = XCUITestOptions()
+        options.platform_name = "iOS"
+        options.automation_name = "XCUITest"
+        options.set_capability("appium:autoLaunch", False)
+        d = webdriver.Remote("http://127.0.0.1:4723", options=options)
+        self.addCleanup(d.quit)
+        report = []
+        self.addCleanup(lambda: save("scene.json", json.dumps(report, indent=2)))
+        bundle = installed_bundle(d)
+        report.append({"T01": bundle})
+        session = None
 
-
-def no_failures(events):
-    return not [e for e in events if e.get("status") == "FAIL"]
-
-
-def wait_for_events(driver, bundle, names, seconds=60):
-    deadline = time.monotonic() + seconds
-    events = []
-    while time.monotonic() < deadline:
-        try:
-            events = pull_trace(driver, bundle)
-            if not no_failures(events):
-                return events
-            if all(has_pass(events, name) for name in names):
-                return events
-        except Exception as exc:
-            save("ios-last-pull-error.txt", repr(exc))
-        time.sleep(2)
-    return events
-
-
-def layout_ratio(events, name):
-    for item in reversed(events):
-        if item.get("stage") != "layout":
-            continue
-        match = re.search(r"(?:^|;)%s=([0-9.]+)" % re.escape(name),
-                          item.get("detail", ""))
-        if match:
-            return float(match.group(1))
-    raise RuntimeError("Missing layout ratio " + name)
-
-
-class IOSGraphicsTest(unittest.TestCase):
-    def test_native_graphics_visible_and_interactive(self):
-        report = {"result": "INCONCLUSIVE", "source": "TotalCross 7.3.0 iOS graphics",
-                  "tests": ["4 colored shapes, Label, Edit, Button, button repaint"]}
-        driver = None
-        bundle = None
-        try:
-            options = XCUITestOptions()
-            options.platform_name = "iOS"
-            options.automation_name = "XCUITest"
-            options.set_capability("appium:autoLaunch", True)
-            options.set_capability("appium:newCommandTimeout", 180)
-            driver = webdriver.Remote("http://127.0.0.1:4723", options=options)
-            report["sessionCreated"] = True
-            bundle = installed_bundle(driver)
-            report["bundleId"] = bundle
-            report["windowSize"] = driver.get_window_size()
-
-            initial = wait_for_events(driver, bundle,
-                                      {"startup", "controls-created",
-                                       "canvas-painted-initial"}, seconds=60)
-            report["initialStages"] = sorted(set(e.get("stage") for e in initial
-                                                   if e.get("status") == "PASS"))
-            # onPaint may return before CoreAnimation presents the completed frame.
-            time.sleep(2)
-            initial_png = driver.get_screenshot_as_png()
-            (OUT / "ios-graphics-initial.png").write_bytes(initial_png)
-            try:
-                save("ios-page-source-initial.xml", driver.page_source)
-            except Exception as exc:
-                report["initialSourceError"] = repr(exc)
-            if not no_failures(initial) or not all(
-                    has_pass(initial, key) for key in
-                    ("startup", "controls-created", "canvas-painted-initial")):
-                report["result"] = "FAIL"
-                self.fail("Native app did not initialize and paint all controls; inspect report")
-            report["initialScreenshot"] = png_metrics(initial_png, "initial")
-            # A black screen is a real test failure, but do NOT abort here:
-            # exercise the invisible button anyway to determine whether native
-            # touch handling and repaint work independently of presentation.
-            report["initialVisualPass"] = report["initialScreenshot"]["pass"]
-
-            ratio_x = layout_ratio(initial, "buttonCenterRelX")
-            ratio_y = layout_ratio(initial, "buttonCenterRelY")
-            dimensions = driver.get_window_size()
-            report["buttonCenterRatio"] = [ratio_x, ratio_y]
-            report["buttonTapAttempts"] = []
-            changed = []
-            # On some iOS versions the status-bar/safe-area inset shifts the
-            # canvas origin relative to Appium's full-screen coordinates.
-            for delta_y in (0.0, 0.035, -0.035, 0.07):
-                x = int(dimensions["width"] * ratio_x)
-                y = int(dimensions["height"] * (ratio_y + delta_y))
+        def check(label, cycles, taps, text="", fresh=False):
+            nonlocal session
+            deadline = time.monotonic() + (30 if fresh else 9)
+            error = "missing frame"
+            while time.monotonic() < deadline:
+                time.sleep(.5)
+                png = d.get_screenshot_as_png()
+                (OUT / (label + ".png")).write_bytes(png)
                 try:
-                    driver.execute_script("mobile: tap", {"x": x, "y": y})
-                    report["buttonTapAttempts"].append({"x": x, "y": y})
+                    events = pull_trace(d, bundle)
+                    st = state(events)
+                    self.assertEqual(st[1:5], [1, cycles, cycles, taps])
+                    self.assertEqual(st[-1].lower(), text)
+                    self.assertEqual(sum(e["stage"] == "startup" for e in events), 1)
+                    for name in ("min", "restore"):
+                        self.assertEqual(sum(e["stage"] == name for e in events), cycles)
+                    if fresh:
+                        self.assertNotEqual(st[0], session)
+                    else:
+                        self.assertEqual(st[0], session)
+                    metrics = png_metrics(png, "updated" if taps % 2 else "initial")
+                    self.assertTrue(metrics["pass"], metrics)
+                    if events[-1]["stage"] == "tap":
+                        self.assertAlmostEqual(st[5] / st[6], metrics["width"] / metrics["height"], delta=.18)
+                    session = st[0]
+                    report.append(dict(step=label, state=st, png=metrics, elapsed=time.monotonic()-start))
+                    save(label + ".json", json.dumps(events))
+                    return
                 except Exception as exc:
-                    report["buttonTapAttempts"].append({"x": x, "y": y,
-                                                         "error": str(exc)})
-                changed = wait_for_events(driver, bundle,
-                                          {"button-pressed", "canvas-painted-updated"},
-                                          seconds=10)
-                if (has_pass(changed, "button-pressed")
-                        and has_pass(changed, "canvas-painted-updated")):
-                    break
-            # Allow the updated Skia frame to reach the iOS window surface.
-            time.sleep(2)
-            updated_png = driver.get_screenshot_as_png()
-            (OUT / "ios-graphics-after-button.png").write_bytes(updated_png)
-            try:
-                save("ios-page-source-after-button.xml", driver.page_source)
-            except Exception as exc:
-                report["updatedSourceError"] = repr(exc)
-            report["finalStages"] = sorted(set(e.get("stage") for e in changed
-                                                 if e.get("status") == "PASS"))
-            report["updatedScreenshot"] = png_metrics(updated_png, "updated")
-            report["buttonEventPass"] = (has_pass(changed, "button-pressed") and
-                                         has_pass(changed, "canvas-painted-updated"))
-            report["updatedVisualPass"] = report["updatedScreenshot"]["pass"]
-            # Report all three independent observations (initial frame, touch
-            # processing, updated frame), preserving both PNGs even on FAIL.
-            failures = []
-            if not report["initialVisualPass"]:
-                failures.append("initial framebuffer is black/missing RGBY palette")
-            if not report["buttonEventPass"]:
-                failures.append("native button event or updated onPaint missing")
-            if not report["updatedVisualPass"]:
-                failures.append("updated framebuffer is black/missing new palette")
-            if not no_failures(changed):
-                failures.append("native TC_GRAPHICS_JSON emitted a FAIL event")
-            report["failures"] = failures
-            report["result"] = "FAIL" if failures else "PASS"
-            if failures:
-                self.fail("; ".join(failures))
-        except BaseException as error:
-            report["error"] = repr(error)
-            raise
-        finally:
-            # Pull the native trace before driver.quit(), even on a black screen,
-            # failed events, or an assertion raised by Appium.
-            if driver is not None and bundle:
-                try:
-                    report["nativeGraphicsTrace"] = pull_native_graphics_trace(driver, bundle)
-                except Exception as exc:
-                    report["nativeGraphicsTraceError"] = repr(exc)
-                    save("ios-native-graphics-pull-error.txt", repr(exc))
-            save("ios-graphics-appium-summary.json", json.dumps(report, indent=2))
-            if driver is not None:
-                try:
-                    driver.quit()
-                except Exception:
-                    pass
+                    error = str(exc)
+            self.fail(label + " " + error)
 
+        def tap(y=.35):
+            size = d.get_window_size()
+            d.execute_script("mobile: tap", {"x": int(size["width"]*.5), "y": int(size["height"]*y)})
 
-if __name__ == "__main__":
-    unittest.main()
+        def launch(label):
+            d.terminate_app(bundle)
+            self.assertLessEqual(d.query_app_state(bundle), 1)
+            begin = time.monotonic()
+            d.activate_app(bundle)
+            check(label, 0, 0, fresh=True)
+            report.append({"launchThroughVerificationSeconds": time.monotonic()-begin})
+
+        start = time.monotonic()
+        launch("T02")
+        tap()
+        check("T03", 0, 1)
+        for i in range(1, 4):
+            d.execute_script("mobile: pressButton", {"name": "home"})
+            time.sleep(1.3)
+            self.assertIn(d.query_app_state(bundle), (2, 3))
+            d.activate_app(bundle)
+            check("T04-return-%s" % i, i, i)
+            tap()
+            check("T04-tap-%s" % i, i, i+1)
+        for n, orientation in enumerate(("LANDSCAPE", "PORTRAIT"), 5):
+            d.orientation = orientation
+            time.sleep(1.5)
+            self.assertEqual(d.orientation, orientation)
+            size = d.get_window_size()
+            self.assertEqual(size["width"] > size["height"], n == 5)
+            tap()
+            check("T05-" + orientation, 3, n)
+        tap(.25)
+        time.sleep(1)
+        self.assertTrue(d.is_keyboard_shown())
+        (OUT/"T06-keyboard.png").write_bytes(d.get_screenshot_as_png())
+        d.execute_script("mobile: keys", {"keys": list("scene")})
+        tap()
+        check("T06", 3, 7, "scene")
+        self.assertFalse(d.is_keyboard_shown())
+        tap()
+        check("T06-again", 3, 8, "scene")
+        launch("T07")
+        tap()
+        check("T07-tap", 0, 1)
+        report.append({"T08": "review device logs, video and crash reports separately"})

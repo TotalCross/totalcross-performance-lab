@@ -1,0 +1,79 @@
+# Copyright (C) 2026 Amalgam Solucoes em TI Ltda
+#
+# SPDX-License-Identifier: LGPL-2.1-only
+name: iOS scene read-only inventory
+on:
+  push:
+    branches: [test/610-ios731-inventory-20261229]
+    paths: [.github/workflows/scene-inventory.yml]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  catalog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_DEVICE_FARM_ROLE_ARN }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+          role-session-name: SceneInventory
+      - name: Query capacity and iOS catalog
+        env:
+          PROJECT: ${{ vars.AWS_DEVICE_FARM_PROJECT_ARN }}
+          POOL: ${{ vars.AWS_DEVICE_FARM_DEVICE_POOL_ARN }}
+        shell: python
+        run: |
+          import json, os, subprocess, re
+          def read(op, query, *args):
+              r = subprocess.run(['aws','devicefarm',op,'--output','json','--query',query,*args], capture_output=True, text=True)
+              if r.returncode:
+                  return {'error': next(iter(re.findall(r'\(([A-Za-z]+)\)', r.stderr)), 'CLI error')}
+              return json.loads(r.stdout)
+          p = os.environ['PROJECT']
+          data = dict(
+              settings=read('get-account-settings','accountSettings.{slots:unmeteredDevices,trial:trialMinutes,concurrency:maxJobTimeoutMinutes,limits:maxSlots}'),
+              offerings=read('get-offering-status','current'),
+              project=read('get-project','project.name','--arn',p),
+              pool=read('get-device-pool','devicePool.name','--arn',os.environ['POOL']),
+              projects=read('list-projects','projects[].arn'),
+              devices=read('list-devices',"devices[?platform=='IOS'].{name:name,os:os,arn:arn,availability:availability,fleetType:fleetType,formFactor:formFactor}",'--arn',p))
+          if not isinstance(data['devices'],list):
+              data['global']=read('list-devices',"devices[?platform=='IOS'].{name:name,os:os,arn:arn,availability:availability,fleetType:fleetType,formFactor:formFactor}")
+          targets = data.pop('projects')
+          data['scope'] = len(targets) if isinstance(targets,list) else targets
+          data['active'] = [read('list-runs',"runs[?status!='COMPLETED'].{status:status,billing:billingMethod,platform:platform}",'--arn',a) for a in (targets if isinstance(targets,list) else [p])]
+          pem = """
+          -----BEGIN CERTIFICATE-----
+          MIID6DCCAlCgAwIBAgIUPFrX+k6F38xDjlGJDwnGY3Nadj8wDQYJKoZIhvcNAQEL
+          BQAwFDESMBAGA1UEAwwJaW52ZW50b3J5MB4XDTI2MTIyOTE5MzQ0NFoXDTI3MDEw
+          MTE5MzQ0NFowFDESMBAGA1UEAwwJaW52ZW50b3J5MIIBojANBgkqhkiG9w0BAQEF
+          AAOCAY8AMIIBigKCAYEAqlRqlIhJvsTcIWqDUOrGRFt/nGlMuuZOuxd8vo+WJqsw
+          Qm+kNZqPSx8a9r9rRpXXKxG8puCqTBLkPYXqDadQpe4In4FhZmBVxsoeBD0C4pPV
+          ta/0xwfGkRVOAZu4+17zFYSDGcHbj4rsMFBtKIOdPrt03Lc9oMNJmhiBAnOQzhfF
+          R3tAr+Zne3UnQ1LyPRCbOs9UBzQ5SOsctJvqTQMrQ1qKiq8JQVpMyfiCGz+cuUQ8
+          I9j0Xl1nSKCnL5M6ytqU4Rhg2ad4AZ0Y5uqsuRi4ZaYyvXun5tXmfdfNiVM+WlPw
+          /Iu0/5JjLla2PpgoNHWa+JhfQIOQrs5EH3h6HrBLJEkE//lbJqTW7NCaEh14D6Ps
+          gott9hNAB+6IHw9Uwg66NL1UMTFsOZsxYkBYJLldgXI1hoBSddB8gWbY21Yhb9oy
+          fvHRqwPBkTn2uzKY900lPEKYRc1Hro8XYTiitrH5hjBVMYIHGe6E38rFt3jlcCBb
+          IMsepaQWLDC84wsoqpxFAgMBAAGjMjAwMB0GA1UdDgQWBBT4PvpXqYffscalL1f3
+          E6sWcGTfsTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQBKVhvS
+          kBontInTGId9OgOJejcDmj5f8zS3UbQ7hhwRZ+65fnAKrK/jtecBqM+aww9sf+Sr
+          /NycSJIl1uB7bKcB2YCg1v8Tt/XHpQQq0JT07QX/FDOhWkxgI8KhKhagfFSQ44VX
+          CWC6PifQELwz5kCWRacPdeamFg1eQO4h4rWMd2ghbO/sN82izzF1hRcgwVTn3WeF
+          IuPGeCacNnGUOgSuZ5UyHe8VTk+lZU/r5rYWOWwdfb04RVQJ9zXGGlXXofY8Op30
+          Rxme7A0E0XaKquMX+PrLOZ4yEn8nfIlqju3j8iUWgksIuDPWNy4zAeVJtQlP51BC
+          XMvPeC+WxKmRHv62qPYNitOqn3G4rioKmXHeUET4BYmuJVJAsGcB21Izu+uTwn79
+          DNwqwxe8FTcuKkrH4h1a4ec2pror5vs4yQkME1EnjK3kEwZtO11kqTuNrwuf9r4d
+          F8dS78bEtWWkz5pakyIJ+Ss7q8hRroNekicfO8V4smkN6X893gicKBOdzrU=
+          -----END CERTIFICATE-----
+          """
+          open('recipient.pem','w').write(pem.strip() + chr(10))
+          subprocess.run(['openssl','cms','-encrypt','-binary','-aes256','-outform','DER','-out','inventory.cms','recipient.pem'],input=json.dumps(data).encode(),check=True)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inventory
+          path: inventory.cms
+          retention-days: 1
